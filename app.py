@@ -29,6 +29,7 @@ from database.database import (
     registrar_historico,
     perdeu_todas,
     perda_parcial,
+    liberar_cesta_demitido,
 )
 from services.importador import importar_excel
 from services.identificacao import (
@@ -36,6 +37,7 @@ from services.identificacao import (
     cadastrar_cracha,
     buscar_por_matricula,
     completar_cracha_pelo_cadastro,
+    buscar_demitido,
 )
 from services import cadastro
 from services.audio_manager import (
@@ -1148,14 +1150,25 @@ def processar_identificacao():
         st.session_state.resultado_liberacao = resultado_liberacao
 
     elif resultado["tipo"] == "DEMITIDO":
-        demitido = resultado["dados"]
-        st.session_state.resultado_liberacao = {
-            "sucesso": False,
-            "resultado": "DEMITIDO",
-            "motivo": "Colaborador cadastrado na lista de demitidos.",
-            "nome": demitido["nome"],
-            "matricula": demitido["chapa"],
-        }
+        # Desligado da aba "Cesta demitidos": libera as cestas indicadas
+        # na planilha (normal e/ou especial), com baixa no estoque.
+        demitido = dict(resultado.get("dados") or {})
+
+        # A identificação no banco pode devolver só parte da linha; busca a
+        # linha completa (id e quantidades de cesta) quando faltar algo.
+        if demitido.get("id") is None or "cesta_especial" not in demitido:
+            demitido = buscar_demitido(demitido.get("chapa") or valor) or demitido
+
+        if demitido.get("id") is None:
+            st.session_state.resultado_liberacao = {
+                "sucesso": False,
+                "resultado": "ERRO",
+                "motivo": "Desligado não localizado no período ativo.",
+                "nome": demitido.get("nome"),
+                "matricula": demitido.get("chapa"),
+            }
+        else:
+            st.session_state.resultado_liberacao = liberar_cesta_demitido(demitido)
 
     elif resultado["tipo"] == "NAO_ENCONTRADO":
         registrar_tentativa_nao_encontrada(valor)
@@ -1836,6 +1849,17 @@ def render_resultado_terminal(resultado):
                     <div style="font-size:15px; font-weight:700; margin-top:3px;">
                         Motivo: {valor_seguro(motivo_parcial)}
                     </div>
+                </div>
+                """
+            )
+
+        if resultado.get("desligado"):
+            observacao = texto_campo(resultado.get("observacoes"))
+            render_html(
+                f"""
+                <div class="aguardando-card">
+                    ⚫ COLABORADOR DESLIGADO — entregar as cestas indicadas acima
+                    {f'<div style="font-size:15px; font-weight:700; margin-top:3px;">Obs.: {valor_seguro(observacao)}</div>' if observacao else ''}
                 </div>
                 """
             )
@@ -2618,7 +2642,9 @@ def tela_importacao():
         return
 
     st.info(
-        'A planilha deve conter as abas "BANCO DE DADOS" e "Cesta demitidos".'
+        'A planilha deve conter as abas "BANCO DE DADOS" e "Cesta demitidos". '
+        "Na aba de desligados, as colunas CESTA NORMAL e CESTA ESPECIAL "
+        "definem quantas cestas cada desligado recebe."
     )
 
     arquivo = st.file_uploader(
@@ -2660,6 +2686,12 @@ def tela_importacao():
                 st.metric(
                     "Demitidos",
                     resultado["demitidos"],
+                )
+
+            if resultado.get("demitidos_cesta_especial"):
+                st.info(
+                    f"⭐ {resultado['demitidos_cesta_especial']} desligado(s) "
+                    "com cesta especial."
                 )
 
             if resultado.get("crachas_do_cadastro"):

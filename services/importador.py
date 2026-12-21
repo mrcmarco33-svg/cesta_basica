@@ -20,12 +20,72 @@ COLUNAS_COLABORADORES = [
     "Data e Hora retirada",
 ]
 
+# Aba de desligados: só CHAPA é obrigatória. Aceita um título acima do
+# cabeçalho e nomes de coluna sem diferença de maiúsculas/acentos.
 COLUNAS_DEMITIDOS = [
     "CHAPA",
-    "NOME",
-    "Retirado",
-    "Data e Hora",
 ]
+
+SINONIMOS_DEMITIDOS = {
+    "CHAPA": {"chapa", "matricula", "mat"},
+    "NOME": {"nome", "nomecompleto", "colaborador"},
+    "CESTA NORMAL": {"cestanormal", "normal"},
+    "CESTA ESPECIAL": {"cestaespecial", "especial"},
+    "OBSERVACOES": {"observacoes", "observacao", "obs"},
+    "Retirado": {"retirado", "confirmacaoderetirada"},
+    "Data e Hora": {"dataehora", "dataehoraretirada", "datahora"},
+}
+
+
+def chave_nome(valor):
+    """'CESTA ESPECIAL', 'Cesta especial ' e 'cesta_especial' viram 'cestaespecial'."""
+    import unicodedata
+
+    texto = unicodedata.normalize("NFKD", str(valor or "")).encode("ascii", "ignore").decode()
+    return "".join(c for c in texto.lower() if c.isalnum())
+
+
+def encontrar_aba(nomes_abas, nome_padrao, palavras_alternativas=()):
+    alvo = chave_nome(nome_padrao)
+    for nome in nomes_abas:
+        if chave_nome(nome) == alvo:
+            return nome
+    for nome in nomes_abas:
+        chave = chave_nome(nome)
+        if any(palavra in chave for palavra in palavras_alternativas):
+            return nome
+    return None
+
+
+def ler_aba_demitidos(excel, aba):
+    """Lê a aba de desligados achando a linha do cabeçalho (até a 10ª linha),
+    porque a planilha pode ter um título como "DESLIGADOS QUE RECEBERÃO..."
+    na primeira linha. Devolve o DataFrame com colunas padronizadas."""
+    bruto = pd.read_excel(excel, sheet_name=aba, header=None, dtype=str)
+
+    linha_cabecalho = None
+    for indice in range(min(10, len(bruto))):
+        valores = {chave_nome(v) for v in bruto.iloc[indice].tolist()}
+        if valores & SINONIMOS_DEMITIDOS["CHAPA"]:
+            linha_cabecalho = indice
+            break
+
+    if linha_cabecalho is None:
+        return pd.DataFrame()
+
+    nomes = []
+    for valor in bruto.iloc[linha_cabecalho].tolist():
+        chave = chave_nome(valor)
+        padrao = next(
+            (campo for campo, sinonimos in SINONIMOS_DEMITIDOS.items() if chave in sinonimos),
+            str(valor),
+        )
+        nomes.append(padrao)
+
+    df = bruto.iloc[linha_cabecalho + 1:].copy()
+    df.columns = nomes
+    df = df.loc[:, ~pd.Index(nomes).duplicated()]
+    return df.dropna(how="all").reset_index(drop=True)
 
 
 # ============================================================
@@ -275,7 +335,16 @@ def preparar_colaboradores(df, periodo_id):
 
 
 def preparar_demitidos(df, periodo_id):
+    """Desligados com a quantidade de cestas de cada um.
+
+    - Com colunas CESTA NORMAL / CESTA ESPECIAL: usa o que está escrito
+      (vazio = 0; SIM ou X = 1).
+    - Planilha antiga, sem essas colunas: 1 cesta normal para cada um.
+    Retorna (registros, avisos).
+    """
     registros = []
+    avisos = []
+    tem_quantidade = "CESTA NORMAL" in df.columns or "CESTA ESPECIAL" in df.columns
 
     for indice, linha in df.iterrows():
         chapa = normalizar_matricula_texto(
@@ -285,26 +354,35 @@ def preparar_demitidos(df, periodo_id):
         if not chapa:
             continue
 
-        registro = {
-            "periodo_id": periodo_id,
-            "chapa": chapa,
-            "chapa_num": normalizar_numero_busca(
-                linha.get("CHAPA")
-            ),
-            "nome": normalizar_texto(
-                linha.get("NOME")
-            ),
-            "retirado": normalizar_texto(
-                linha.get("Retirado")
-            ),
-            "data_hora": normalizar_texto(
-                linha.get("Data e Hora")
-            ),
-        }
+        if tem_quantidade:
+            cesta_normal = normalizar_quantidade(linha.get("CESTA NORMAL"))
+            cesta_especial = normalizar_quantidade(linha.get("CESTA ESPECIAL"))
+        else:
+            cesta_normal, cesta_especial = 1, 0
 
-        registros.append(registro)
+        nome = normalizar_texto(linha.get("NOME"))
 
-    return registros
+        if cesta_normal <= 0 and cesta_especial <= 0:
+            avisos.append(
+                f"Desligado {chapa} ({nome or 'sem nome'}) está sem cesta "
+                "normal nem especial na planilha: o terminal vai negar."
+            )
+
+        registros.append(
+            {
+                "periodo_id": periodo_id,
+                "chapa": chapa,
+                "chapa_num": normalizar_numero_busca(linha.get("CHAPA")),
+                "nome": nome,
+                "cesta_normal": cesta_normal,
+                "cesta_especial": cesta_especial,
+                "observacoes": normalizar_texto(linha.get("OBSERVACOES")),
+                "retirado": normalizar_texto(linha.get("Retirado")),
+                "data_hora": normalizar_texto(linha.get("Data e Hora")),
+            }
+        )
+
+    return registros, avisos
 
 
 # ============================================================
@@ -482,27 +560,61 @@ def salvar_colaboradores(registros, periodo_id):
     return info
 
 
-def salvar_demitidos(registros):
+def salvar_demitidos(registros, periodo_id):
+    """Grava os desligados do período. Quem já retirou pelo terminal
+    continua como retirado mesmo se a planilha for importada de novo."""
     if not registros:
-        return 0
+        return {"total": 0, "retiradas_preservadas": 0}
 
     cliente = obter_supabase()
-    total = 0
+    existentes = {}
 
-    for lote in dividir_em_lotes(registros, 500):
-        (
+    for lote in dividir_em_lotes([r["chapa"] for r in registros], 500):
+        resposta = (
             cliente
             .table("demitidos")
-            .upsert(
-                lote,
-                on_conflict="periodo_id,chapa",
-            )
+            .select("chapa,retirado,data_hora")
+            .eq("periodo_id", periodo_id)
+            .in_("chapa", lote)
             .execute()
         )
+        for linha in resposta.data or []:
+            existentes[str(linha.get("chapa"))] = linha
+
+    preservadas = 0
+    payload = []
+
+    for registro in registros:
+        item = dict(registro)
+        existente = existentes.get(item["chapa"])
+
+        if existente and normalizar_texto(existente.get("retirado")):
+            item["retirado"] = existente.get("retirado")
+            item["data_hora"] = existente.get("data_hora")
+            preservadas += 1
+
+        payload.append(item)
+
+    total = 0
+
+    for lote in dividir_em_lotes(payload, 500):
+        try:
+            cliente.table("demitidos").upsert(
+                lote,
+                on_conflict="periodo_id,chapa",
+            ).execute()
+        except Exception as erro:
+            if "cesta_" in str(erro) or "observacoes" in str(erro):
+                raise RuntimeError(
+                    "O banco ainda não tem as colunas de cesta dos desligados. "
+                    "Rode o arquivo sql/004_desligados.sql no SQL Editor do Supabase "
+                    "e importe de novo."
+                ) from erro
+            raise
 
         total += len(lote)
 
-    return total
+    return {"total": total, "retiradas_preservadas": preservadas}
 
 
 # ============================================================
@@ -527,14 +639,20 @@ def importar_excel(caminho_arquivo, usuario=None):
             caminho_arquivo
         )
 
-        if ABA_COLABORADORES not in excel.sheet_names:
+        aba_colaboradores = encontrar_aba(excel.sheet_names, ABA_COLABORADORES)
+        aba_demitidos = encontrar_aba(
+            excel.sheet_names, ABA_DEMITIDOS, ("demitid", "deslig")
+        )
+
+        if aba_colaboradores is None:
             resultado["erros"].append(
                 f'A planilha não possui a aba "{ABA_COLABORADORES}".'
             )
 
-        if ABA_DEMITIDOS not in excel.sheet_names:
+        if aba_demitidos is None:
             resultado["erros"].append(
-                f'A planilha não possui a aba "{ABA_DEMITIDOS}".'
+                f'A planilha não possui a aba "{ABA_DEMITIDOS}" '
+                "(ou outra aba com \"demitidos\" ou \"desligados\" no nome)."
             )
 
         if resultado["erros"]:
@@ -542,21 +660,17 @@ def importar_excel(caminho_arquivo, usuario=None):
 
         df_colaboradores = pd.read_excel(
             excel,
-            sheet_name=ABA_COLABORADORES,
+            sheet_name=aba_colaboradores,
             dtype=str,
         )
 
-        df_demitidos = pd.read_excel(
-            excel,
-            sheet_name=ABA_DEMITIDOS,
-            dtype=str,
-        )
+        df_demitidos = ler_aba_demitidos(excel, aba_demitidos)
 
         resultado["erros"].extend(
             validar_colunas(
                 df_colaboradores,
                 COLUNAS_COLABORADORES,
-                ABA_COLABORADORES,
+                aba_colaboradores,
             )
         )
 
@@ -564,7 +678,7 @@ def importar_excel(caminho_arquivo, usuario=None):
             validar_colunas(
                 df_demitidos,
                 COLUNAS_DEMITIDOS,
-                ABA_DEMITIDOS,
+                aba_demitidos,
             )
         )
 
@@ -596,10 +710,11 @@ def importar_excel(caminho_arquivo, usuario=None):
         if resultado["erros"]:
             return resultado
 
-        registros_demitidos = preparar_demitidos(
+        registros_demitidos, avisos_demitidos = preparar_demitidos(
             df_demitidos,
             periodo_id,
         )
+        resultado["avisos"].extend(avisos_demitidos)
 
         # Atualiza o cadastro permanente (nome/setor e crachás novos).
         try:
@@ -622,9 +737,15 @@ def importar_excel(caminho_arquivo, usuario=None):
         resultado["crachas_do_cadastro"] = info["crachas_do_cadastro"]
         resultado["avisos"].extend(info["crachas_duplicados_removidos"])
 
-        resultado["demitidos"] = salvar_demitidos(
-            registros_demitidos
+        info_demitidos = salvar_demitidos(
+            registros_demitidos,
+            periodo_id,
         )
+        resultado["demitidos"] = info_demitidos["total"]
+        resultado["demitidos_cesta_especial"] = sum(
+            1 for r in registros_demitidos if r["cesta_especial"] > 0
+        )
+        resultado["retiradas_preservadas"] += info_demitidos["retiradas_preservadas"]
 
         return resultado
 

@@ -868,6 +868,61 @@ def liberar_cesta(colaborador_id, tipo_identificacao):
         }
 
 
+def liberar_cesta_demitido(demitido, tipo_identificacao="CHAPA (DESLIGADO)"):
+    """Libera as cestas de um desligado (normal e/ou especial, conforme a
+    planilha). A conferência de retirada dupla e do estoque é feita de forma
+    atômica no banco (sql/004_desligados.sql)."""
+    base = {
+        "nome": demitido.get("nome"),
+        "matricula": demitido.get("chapa"),
+        "setor": "DESLIGADO",
+        "desligado": True,
+        "observacoes": demitido.get("observacoes"),
+    }
+
+    if entrega_esta_finalizada():
+        registrar_historico(
+            tipo_identificacao=tipo_identificacao,
+            matricula=demitido.get("chapa"),
+            nome=demitido.get("nome"),
+            setor="DESLIGADO",
+            resultado="NEGADO",
+            motivo="Entrega finalizada. Não é possível realizar nova retirada.",
+        )
+        return dict(
+            base,
+            sucesso=False,
+            resultado="NEGADO",
+            motivo="Entrega finalizada. Não é possível realizar nova retirada.",
+        )
+
+    try:
+        resposta = conectar().rpc(
+            "liberar_cesta_demitido_rpc",
+            {
+                "p_demitido_id": int(demitido["id"]),
+                "p_tipo_identificacao": tipo_identificacao,
+            },
+        ).execute()
+    except Exception as erro:
+        mensagem = str(erro)
+        if "liberar_cesta_demitido_rpc" in mensagem or "PGRST202" in mensagem:
+            mensagem = (
+                "A liberação de desligados ainda não está ativa no banco. "
+                "Rode o arquivo sql/004_desligados.sql no SQL Editor do Supabase."
+            )
+        return dict(base, sucesso=False, resultado="ERRO", motivo=mensagem)
+
+    dados = resposta.data
+    if isinstance(dados, list):
+        dados = dados[0] if dados else None
+    if not isinstance(dados, dict):
+        return dict(base, sucesso=False, resultado="ERRO",
+                    motivo="Resposta inválida da liberação do desligado.")
+
+    return dict(base, **dados)
+
+
 # ============================================================
 # INDICADORES
 # ============================================================
